@@ -66,8 +66,57 @@ app = Flask(__name__,
             static_folder='web/static',
             template_folder='web/templates')
 
-app.secret_key = os.getenv('FLASK_SECRET_KEY', secrets.token_hex(32))
-CORS(app)
+# -- Security settings -------------------------------------------------------
+# Production is detected on Cloud Run (K_SERVICE) or with SPARKME_ENV=production.
+IS_PRODUCTION = bool(os.getenv('K_SERVICE')) or \
+    os.getenv('SPARKME_ENV', '').lower() == 'production'
+
+def _env_flag(name: str, default: bool) -> bool:
+    value = os.getenv(name)
+    if value is None:
+        return default
+    return value.strip().lower() in ('1', 'true', 'yes', 'on')
+
+_secret_key = os.getenv('FLASK_SECRET_KEY')
+if not _secret_key:
+    if IS_PRODUCTION:
+        # A random key per process logs everyone out on each restart and
+        # breaks logins as soon as there is more than one instance.
+        raise RuntimeError("FLASK_SECRET_KEY must be set in production")
+    print("[Security] FLASK_SECRET_KEY not set: using a temporary key (development only)")
+    _secret_key = secrets.token_hex(32)
+app.secret_key = _secret_key
+
+app.config.update(
+    SESSION_COOKIE_HTTPONLY=True,
+    SESSION_COOKIE_SAMESITE='Lax',
+    SESSION_COOKIE_SECURE=_env_flag('SESSION_COOKIE_SECURE', IS_PRODUCTION),
+    REMEMBER_COOKIE_HTTPONLY=True,
+    REMEMBER_COOKIE_SAMESITE='Lax',
+    REMEMBER_COOKIE_SECURE=_env_flag('SESSION_COOKIE_SECURE', IS_PRODUCTION),
+    # Voice uploads are short clips; refuse anything larger.
+    MAX_CONTENT_LENGTH=int(os.getenv('MAX_UPLOAD_MB', '25')) * 1024 * 1024,
+)
+
+# The web pages are served by this app (same origin), so cross-origin access
+# is off by default. List extra origins in ALLOWED_ORIGINS (comma-separated).
+ALLOWED_ORIGINS = [o.strip() for o in os.getenv('ALLOWED_ORIGINS', '').split(',') if o.strip()]
+if ALLOWED_ORIGINS:
+    CORS(app, origins=ALLOWED_ORIGINS, supports_credentials=True)
+
+# Internal debugging endpoints are disabled unless explicitly enabled.
+ENABLE_DEBUG_ROUTES = _env_flag('ENABLE_DEBUG_ROUTES', False)
+
+@app.after_request
+def _set_security_headers(response):
+    response.headers.setdefault('X-Content-Type-Options', 'nosniff')
+    response.headers.setdefault('X-Frame-Options', 'DENY')
+    response.headers.setdefault('Referrer-Policy', 'same-origin')
+    # The voice interview needs the microphone of this site only.
+    response.headers.setdefault('Permissions-Policy', 'microphone=(self), camera=(), geolocation=()')
+    if app.config['SESSION_COOKIE_SECURE']:
+        response.headers.setdefault('Strict-Transport-Security', 'max-age=31536000; includeSubDomains')
+    return response
 
 # =============================================================================
 # AUTHENTICATION SETUP
@@ -212,12 +261,28 @@ def create_interview_session(user_id: str) -> tuple[InterviewSession, str]:
     
     return interview_session, session_token
 
+def _owned_by_current_user(wrapper: Optional[SessionWrapper]) -> Optional[SessionWrapper]:
+    """Return the session only if it belongs to the logged-in user.
+
+    Without this check, any logged-in participant holding another
+    participant's session token could read or write their interview.
+    """
+    if wrapper is None:
+        return None
+    if not getattr(current_user, 'is_authenticated', False):
+        return None
+    if wrapper.user_id != current_user.id:
+        app.logger.warning("Refused access to a session owned by another user")
+        return None
+    return wrapper
+
 def get_session(session_token: str) -> Optional[InterviewSession]:
-    wrapper = active_sessions.get(session_token)
+    wrapper = get_session_wrapper(session_token)
     return wrapper.interview_session if wrapper is not None else None
 
 def get_session_wrapper(session_token: str) -> Optional[SessionWrapper]:
-    return active_sessions.get(session_token)
+    """Look up a session of the current user (request context only)."""
+    return _owned_by_current_user(active_sessions.get(session_token))
 
 # =============================================================================
 # AUTHENTICATION ROUTES (NO @login_required)
@@ -466,11 +531,9 @@ def get_messages():
 
     session = get_session(session_token)
     if not session:
-        print(f"[get_messages] Invalid session_token={session_token}")
         return jsonify({
             'success': False,
-            'error': 'Invalid or expired session',
-            'active_sessions_count': len(active_sessions)
+            'error': 'Invalid or expired session'
         }), 400
 
     messages = []
@@ -733,13 +796,15 @@ def session_status():
 @login_required  # PROTECTED
 def debug_session():
     """Development-only: return session internals"""
+    if not ENABLE_DEBUG_ROUTES:
+        return jsonify({'success': False, 'error': 'Not found'}), 404
     session_token = request.args.get('session_token')
     if not session_token:
         return jsonify({'success': False, 'error': 'session_token required'}), 400
 
     wrapper = get_session_wrapper(session_token)
     if not wrapper:
-        return jsonify({'success': False, 'error': 'Invalid or expired session', 'active_sessions_count': len(active_sessions)}), 400
+        return jsonify({'success': False, 'error': 'Invalid or expired session'}), 400
 
     session = wrapper.interview_session
 
@@ -839,6 +904,9 @@ def get_last_messages():
     session_token = request.args.get('session_token')
     if not session_token:
         return jsonify({'success': False, 'error': 'session_token required'}), 400
+
+    if get_session_wrapper(session_token) is None:
+        return jsonify({'success': False, 'error': 'Invalid or expired session'}), 400
 
     msgs = last_messages_by_session.get(session_token, {})
     return jsonify({
