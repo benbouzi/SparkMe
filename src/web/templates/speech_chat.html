@@ -197,9 +197,10 @@
 
             updateStatus('Processing your speech...');
 
-            const audioBlob = new Blob(audioChunks, { type: 'audio/wav' });
+            // Keep the real recording format (WebM/Opus on Chrome, MP4 on Safari).
+            const audioBlob = new Blob(audioChunks, { type: (mediaRecorder && mediaRecorder.mimeType) || 'audio/webm' });
             const formData = new FormData();
-            formData.append('audio', audioBlob);
+            formData.append('audio', audioBlob, 'recording');
             formData.append('session_token', sessionToken);
 
             try {

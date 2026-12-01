@@ -16,6 +16,7 @@ import time
 import logging
 import secrets
 import hmac
+import tempfile
 import json
 from urllib.parse import urlparse
 from logging.handlers import RotatingFileHandler
@@ -56,7 +57,9 @@ config = AppConfig()
 TTS_PROVIDER = os.getenv('TTS_PROVIDER', 'openai')
 TTS_VOICE = os.getenv('TTS_VOICE', 'alloy')
 tts_engine: TextToSpeechBase = create_tts_engine(provider=TTS_PROVIDER, voice=TTS_VOICE)
-stt_engine = create_stt_engine()
+# The web server receives recordings from the browser: no microphone needed.
+STT_PROVIDER = os.getenv('STT_PROVIDER', 'openai')
+stt_engine = create_stt_engine(require_microphone=False, provider=STT_PROVIDER)
 
 # =============================================================================
 # FLASK APP SETUP
@@ -499,11 +502,10 @@ def send_voice():
     if stt_engine is None:
         return jsonify({
             'success': False,
-            'error': 'Voice input is not enabled on this server (PyAudio not available)'
+            'error': 'Voice input is not enabled on this server'
         }), 503
 
-    temp_audio_path = Path(f"temp_audio_{uuid.uuid4().hex}.wav")
-    audio_file.save(temp_audio_path)
+    temp_audio_path = save_audio_upload(audio_file)
 
     try:
         transcribed_text = transcribe_audio_to_text(temp_audio_path)
@@ -850,6 +852,9 @@ def process_audio():
     if not audio_file:
         return jsonify({'success': False, 'error': 'No audio file provided'}), 400
 
+    if stt_engine is None:
+        return jsonify({'success': False, 'error': 'Voice input is not enabled on this server'}), 503
+
     user_id = current_user.id
     
     if not session_token:
@@ -859,8 +864,7 @@ def process_audio():
         if not interview_session:
             interview_session, session_token = create_interview_session(user_id=user_id)
 
-    temp_audio_path = Path(f"temp_audio_{uuid.uuid4().hex}.wav")
-    audio_file.save(temp_audio_path)
+    temp_audio_path = save_audio_upload(audio_file)
 
     try:
         transcribed_text = transcribe_audio_to_text(temp_audio_path)
@@ -951,6 +955,21 @@ def generate_speech_from_text(text: str, output_path: Path) -> Path:
     os.makedirs(os.path.dirname(str(output_path)) or '.', exist_ok=True)
     result_path = tts_engine.text_to_speech(text=text, output_path=str(output_path))
     return Path(result_path)
+
+_AUDIO_SUFFIXES = {
+    'audio/webm': '.webm', 'video/webm': '.webm',
+    'audio/ogg': '.ogg', 'audio/mp4': '.mp4', 'audio/x-m4a': '.m4a',
+    'audio/mpeg': '.mp3', 'audio/wav': '.wav', 'audio/x-wav': '.wav',
+}
+
+def save_audio_upload(audio_file) -> Path:
+    """Save a browser recording in the temp dir with an extension that
+    matches its real format (browsers record WebM/Opus or MP4/AAC, not WAV)."""
+    mimetype = (audio_file.mimetype or '').split(';')[0].strip().lower()
+    suffix = _AUDIO_SUFFIXES.get(mimetype, '.webm')
+    path = Path(tempfile.gettempdir()) / f"sparkme_audio_{uuid.uuid4().hex}{suffix}"
+    audio_file.save(path)
+    return path
 
 def transcribe_audio_to_text(audio_path: Path) -> str:
     """Transcribe audio file to text using speech recognition"""

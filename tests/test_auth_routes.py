@@ -111,3 +111,17 @@ def test_production_requires_secret_key(tmp_path, monkeypatch):
     with pytest.raises(RuntimeError, match="FLASK_SECRET_KEY"):
         importlib.import_module("src.main_flask")
     sys.modules.pop("src.main_flask", None)
+
+
+def test_voice_upload_keeps_real_format(client):
+    import io
+    from werkzeug.datastructures import FileStorage
+    import src.main_flask as main_flask
+
+    for mimetype, suffix in (("audio/webm;codecs=opus", ".webm"), ("audio/mp4", ".mp4"), ("", ".webm")):
+        f = FileStorage(stream=io.BytesIO(b"data"), filename="recording", content_type=mimetype)
+        path = main_flask.save_audio_upload(f)
+        try:
+            assert path.suffix == suffix
+        finally:
+            path.unlink()
