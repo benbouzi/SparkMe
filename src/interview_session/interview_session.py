@@ -155,6 +155,9 @@ class InterviewSession:
                            interview_config: InterviewConfig,
                            max_turns: Optional[int]):
         """Create the participants and agents of the session."""
+        # Set when the participant asked for erasure: nothing is saved.
+        self.discard_data = False
+
         # Chat history
         self.chat_history: list[Message] = []
 
@@ -454,15 +457,16 @@ class InterviewSession:
         finally:
             self.session_in_progress = False
 
-            # Save memory bank
-            self.memory_bank.save_to_file(self.user_id)
-            SessionLogger.log_to_file(
-                "execution_log", f"[COMPLETED] Memory bank saved")
+            if not self.discard_data:
+                # Save memory bank
+                self.memory_bank.save_to_file(self.user_id)
+                SessionLogger.log_to_file(
+                    "execution_log", f"[COMPLETED] Memory bank saved")
 
-            # Save historical question bank
-            self.historical_question_bank.save_to_file(self.user_id)
-            SessionLogger.log_to_file(
-                "execution_log", f"[COMPLETED] Question bank saved")
+                # Save historical question bank
+                self.historical_question_bank.save_to_file(self.user_id)
+                SessionLogger.log_to_file(
+                    "execution_log", f"[COMPLETED] Question bank saved")
 
             self.session_completed = True
             SessionLogger.log_to_file(

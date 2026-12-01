@@ -1,0 +1,55 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>My data - Interview App</title>
+    <style>
+        * { margin: 0; padding: 0; box-sizing: border-box; }
+        body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+               background: linear-gradient(135deg, #667eea 0%, #764ba2 100%); min-height: 100vh;
+               display: flex; align-items: center; justify-content: center; padding: 24px 16px; }
+        .container { background: white; padding: 32px; border-radius: 12px;
+                     box-shadow: 0 20px 60px rgba(0,0,0,.3); width: 100%; max-width: 720px; }
+        h1 { color: #333; margin-bottom: 20px; font-size: 26px; }
+        h2 { color: #333; margin: 20px 0 8px; font-size: 18px; }
+        p, li { color: #444; line-height: 1.6; margin-bottom: 10px; }
+        ul { margin-left: 20px; }
+        .notice { max-height: 50vh; overflow-y: auto; border: 1px solid #ddd; border-radius: 8px;
+                  padding: 16px; margin-bottom: 20px; background: #fafafa; }
+        label { display: flex; gap: 10px; align-items: flex-start; color: #333; margin-bottom: 16px; }
+        button, .button { display: inline-block; padding: 12px 20px; border: 0; border-radius: 8px;
+                  background: linear-gradient(135deg, #667eea 0%, #764ba2 100%); color: white;
+                  font-size: 15px; cursor: pointer; text-decoration: none; margin: 4px 8px 4px 0; }
+        .secondary { background: #eee; color: #333; }
+        .danger { background: #c62828; }
+        .flash { padding: 10px 14px; border-radius: 8px; margin-bottom: 16px; background: #fdecea; color: #8a1c1c; }
+        .flash.success, .flash.info { background: #e8f5e9; color: #1b5e20; }
+        .muted { color: #777; font-size: 14px; }
+    </style>
+</head>
+<body>
+    <div class="container">
+        <h1>My data</h1>
+        {% with messages = get_flashed_messages(with_categories=true) %}
+          {% for category, message in messages %}<div class="flash {{ category }}">{{ message }}</div>{% endfor %}
+        {% endwith %}
+        <p>Account: <strong>{{ username }}</strong>{% if consent_date %}, consent given on {{ consent_date }}{% endif %}.</p>
+        {% if retention_days %}<p>Your answers are kept for {{ retention_days }} days after your last activity, then erased automatically.</p>{% endif %}
+
+        <h2>Download</h2>
+        <p>A ZIP file with your account details, your interview transcripts, the notes taken by the interviewer and the related logs.</p>
+        <a class="button" href="/api/my-data/export">Download my data</a>
+
+        <h2>Erase</h2>
+        <p>Erases your account and everything recorded during your interviews. This cannot be undone.</p>
+        <form method="POST" action="/api/my-data/delete"
+              onsubmit="return confirm('Erase your account and all your interview data? This cannot be undone.');">
+            <input type="hidden" name="confirm" value="yes">
+            <button type="submit" class="danger">Erase my account and data</button>
+        </form>
+        {% if contact %}<p class="muted">Questions about your data: {{ contact }}</p>{% endif %}
+        <p><a class="button secondary" href="/">Back</a></p>
+    </div>
+</body>
+</html>

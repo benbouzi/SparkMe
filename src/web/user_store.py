@@ -27,7 +27,7 @@ from dataclasses import dataclass
 from typing import Optional
 
 import bcrypt
-from sqlalchemy import Column, Float, String, create_engine, select
+from sqlalchemy import Column, Float, String, create_engine, delete, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import declarative_base, sessionmaker
 
@@ -45,6 +45,15 @@ class UserRecord(Base):
     username = Column(String(150), unique=True, nullable=False, index=True)
     password_hash = Column(String(255), nullable=False)
     created_at = Column(Float, nullable=False)
+
+
+class ConsentRecord(Base):
+    """Participant's agreement to the information notice (GDPR art. 6/7)."""
+    __tablename__ = "consents"
+
+    user_id = Column(String(64), primary_key=True)
+    version = Column(String(64), primary_key=True)
+    accepted_at = Column(Float, nullable=False)
 
 
 @dataclass(frozen=True)
@@ -147,6 +156,41 @@ class UserStore:
                 row.password_hash = hash_password(password)
                 db.commit()
             return UserAccount(row.id, row.username)
+
+    def list_user_ids(self) -> list:
+        with self._session() as db:
+            return [row[0] for row in db.execute(select(UserRecord.id)).all()]
+
+    def created_at(self, user_id: str) -> Optional[float]:
+        with self._session() as db:
+            row = db.get(UserRecord, user_id)
+            return row.created_at if row else None
+
+    def delete(self, user_id: str) -> None:
+        """Delete the account and its consent records."""
+        with self._session() as db:
+            db.execute(delete(ConsentRecord).where(ConsentRecord.user_id == user_id))
+            db.execute(delete(UserRecord).where(UserRecord.id == user_id))
+            db.commit()
+
+    # -- consent -----------------------------------------------------------
+
+    def record_consent(self, user_id: str, version: str) -> None:
+        with self._session() as db:
+            if db.get(ConsentRecord, (user_id, version)) is None:
+                db.add(ConsentRecord(user_id=user_id, version=version,
+                                     accepted_at=time.time()))
+                db.commit()
+
+    def consent_accepted_at(self, user_id: str, version: str) -> Optional[float]:
+        with self._session() as db:
+            row = db.get(ConsentRecord, (user_id, version))
+            return row.accepted_at if row else None
+
+    def withdraw_consent(self, user_id: str) -> None:
+        with self._session() as db:
+            db.execute(delete(ConsentRecord).where(ConsentRecord.user_id == user_id))
+            db.commit()
 
     def import_legacy_json(self, path: str) -> int:
         """Import accounts from the former users.json file (idempotent)."""

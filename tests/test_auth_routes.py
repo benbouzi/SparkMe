@@ -125,3 +125,30 @@ def test_voice_upload_keeps_real_format(client):
             assert path.suffix == suffix
         finally:
             path.unlink()
+
+
+def test_consent_is_required_before_the_interview(client):
+    _login(client, "alice")
+    assert client.get("/").headers["Location"].endswith("/consent")
+    assert client.post("/api/start-session").status_code == 403
+    assert b"Information and consent" in client.get("/consent").data
+    assert client.post("/consent", data={"accept": "yes"}).status_code == 302
+    assert client.get("/").status_code == 200
+
+
+def test_erasure_deletes_account_and_files(client, tmp_path):
+    import src.main_flask as main_flask
+    _login(client, "alice")
+    client.post("/consent", data={"accept": "yes"})
+    user_id = next(iter(main_flask.user_store.list_user_ids()))
+    data_dir = tmp_path / "data" / user_id
+    (data_dir / "x.txt").write_text("answer")
+
+    export = client.get("/api/my-data/export")
+    assert export.mimetype == "application/zip"
+
+    resp = client.post("/api/my-data/delete", data={"confirm": "yes"})
+    assert resp.status_code == 302
+    assert not data_dir.exists()
+    assert main_flask.user_store.get(user_id) is None
+    assert client.post("/login", data={"username": "alice", "password": "longpassword"}).status_code == 200
