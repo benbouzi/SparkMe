@@ -53,3 +53,61 @@ def test_login_lockout_after_failures(client):
         client.post("/login", data={"username": "alice", "password": "wrong"})
     resp = client.post("/login", data={"username": "alice", "password": "longpassword"})
     assert resp.status_code == 429
+
+
+def _login(client, username):
+    register(client, username, "longpassword")
+    client.post("/login", data={"username": username, "password": "longpassword"})
+
+
+def test_user_cannot_read_another_users_session(client, monkeypatch):
+    import src.main_flask as main_flask
+
+    class FakeUser:
+        def get_and_clear_messages(self):  # pragma: no cover - must not be reached
+            raise AssertionError("other user's messages were read")
+
+    class FakeSession:
+        user = FakeUser()
+        session_in_progress = True
+        session_completed = False
+        chat_history = []
+
+    _login(client, "mallory")
+    wrapper = main_flask.SessionWrapper("victim-token", FakeSession(), user_id="victim-id")
+    monkeypatch.setitem(main_flask.active_sessions, "victim-token", wrapper)
+
+    for url in ("/api/get-messages?session_token=victim-token",
+                "/get_last_messages?session_token=victim-token",
+                "/api/session-status?session_token=victim-token"):
+        resp = client.get(url)
+        assert resp.status_code == 400, url
+        assert resp.get_json()["success"] is False
+
+    resp = client.post("/api/end-session", json={"session_token": "victim-token"})
+    assert resp.status_code == 400
+
+
+def test_debug_route_disabled_by_default(client):
+    _login(client, "alice")
+    assert client.get("/api/debug-session?session_token=x").status_code == 404
+
+
+def test_security_headers_and_no_wildcard_cors(client):
+    resp = client.get("/login", headers={"Origin": "https://evil.example"})
+    assert resp.headers["X-Content-Type-Options"] == "nosniff"
+    assert resp.headers["X-Frame-Options"] == "DENY"
+    assert "Access-Control-Allow-Origin" not in resp.headers
+
+
+def test_production_requires_secret_key(tmp_path, monkeypatch):
+    monkeypatch.setenv("OPENAI_API_KEY", "test")
+    monkeypatch.setenv("DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("DATABASE_URL", f"sqlite:///{tmp_path / 'app.db'}")
+    monkeypatch.setenv("SPARKME_ENV", "production")
+    monkeypatch.delenv("FLASK_SECRET_KEY", raising=False)
+    monkeypatch.chdir(tmp_path)
+    sys.modules.pop("src.main_flask", None)
+    with pytest.raises(RuntimeError, match="FLASK_SECRET_KEY"):
+        importlib.import_module("src.main_flask")
+    sys.modules.pop("src.main_flask", None)
