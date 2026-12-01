@@ -1,15 +1,11 @@
 
 import os
-from google.oauth2 import service_account
+
+from src.utils.llm.models.gcp import load_gcp_settings
 
 from src.utils.llm.models.data import ModelResponse
 
 
-# Required scopes for Vertex AI
-SCOPES = [
-    "https://www.googleapis.com/auth/cloud-platform",
-    "https://www.googleapis.com/auth/cloud-platform.read-only"
-]
 
 # Map of Claude model names to their Vertex AI model names
 claude_vertex_model_mapping = {
@@ -38,29 +34,21 @@ class ClaudeVertexEngine:
         self.model_name = model_name
         self.vertex_model_name = \
               claude_vertex_model_mapping.get(model_name, model_name)
+        # Translate the generic engine options to Messages API parameters:
+        # get_engine passes max_tokens_to_sample (legacy Text Completions
+        # name) and base_url, which messages.create() rejects.
+        kwargs = dict(kwargs)
+        kwargs.pop("base_url", None)
+        max_tokens = kwargs.pop("max_tokens_to_sample", None) or kwargs.pop("max_tokens", None)
+        kwargs["max_tokens"] = int(max_tokens or 4096)
         self.kwargs = kwargs
         
-        # Get GCP configuration from environment variables
-        project_id = os.getenv("GCP_PROJECT")
-        region = os.getenv("GCP_REGION")
-        credentials_path = os.getenv("GCP_CREDENTIALS")
-        
-        if not project_id or not region:
-            raise ValueError(
-                "GCP_PROJECT and GCP_REGION must be provided in .env"
-            )
-        
-        if not credentials_path or not os.path.exists(credentials_path):
-            raise ValueError(
-                f"GCP_CREDENTIALS path not found: {credentials_path}"
-            )
-        
-        # Load credentials from the specified file with required scopes
-        credentials = service_account.Credentials.from_service_account_file(
-            credentials_path,
-            scopes=SCOPES
-        )
-                
+        # GCP project, region and credentials (service-account file or
+        # Application Default Credentials, e.g. on Cloud Run)
+        settings = load_gcp_settings(region_env="CLAUDE_VERTEX_REGION")
+        project_id, region, credentials = \
+            settings.project, settings.region, settings.credentials
+
         # Initialize the AnthropicVertex client
         try:
             self.client = AnthropicVertex(

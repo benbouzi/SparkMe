@@ -2,6 +2,7 @@
 Embedding service with multiple backend options:
 - OpenAI: Uses OpenAI's embedding API (default)
 - vLLM: Uses local vLLM server for offline embeddings
+- Vertex: Uses Vertex AI embeddings in a chosen (e.g. EU) region
 - NoOp: Disabled embeddings (returns zero vectors)
 
 Configure via EMBEDDING_BACKEND environment variable.
@@ -103,6 +104,57 @@ class VLLMEmbeddingBackend(EmbeddingBackend):
         return [np.array(item.embedding, dtype=np.float32) for item in response.data]
 
 
+class VertexEmbeddingBackend(EmbeddingBackend):
+    """Vertex AI embedding backend, served from a chosen region.
+
+    Keeps the interview text in the EU when GCP_REGION (or
+    VERTEX_EMBEDDING_REGION) is a European region.
+
+    Environment variables:
+    - VERTEX_EMBEDDING_MODEL: default text-multilingual-embedding-002
+    - VERTEX_EMBEDDING_DIM: output dimension (default 768)
+    - VERTEX_EMBEDDING_REGION: overrides GCP_REGION for embeddings
+    """
+
+    # Vertex accepts at most 250 texts per request; stay well below.
+    _BATCH_SIZE = 100
+
+    def __init__(self, model=None):
+        from src.utils.llm.models.gcp import load_gcp_settings
+
+        self.model_name = os.getenv("VERTEX_EMBEDDING_MODEL", "text-multilingual-embedding-002")
+        self._dimension = int(os.getenv("VERTEX_EMBEDDING_DIM", "768"))
+        if model is None:
+            import vertexai
+            from vertexai.language_models import TextEmbeddingModel
+
+            settings = load_gcp_settings(region_env="VERTEX_EMBEDDING_REGION")
+            vertexai.init(project=settings.project, location=settings.region,
+                          credentials=settings.credentials)
+            model = TextEmbeddingModel.from_pretrained(self.model_name)
+        self.model = model
+
+    def get_embedding_dimension(self) -> int:
+        return self._dimension
+
+    def _embed(self, texts: List[str]) -> List[np.ndarray]:
+        from vertexai.language_models import TextEmbeddingInput
+
+        vectors = []
+        for i in range(0, len(texts), self._BATCH_SIZE):
+            batch = [TextEmbeddingInput(t, "SEMANTIC_SIMILARITY")
+                     for t in texts[i:i + self._BATCH_SIZE]]
+            results = self.model.get_embeddings(batch, output_dimensionality=self._dimension)
+            vectors.extend(np.array(r.values, dtype=np.float32) for r in results)
+        return vectors
+
+    def get_embedding(self, text: str) -> np.ndarray:
+        return self._embed([text])[0]
+
+    def get_embeddings_batch(self, texts: List[str]) -> List[np.ndarray]:
+        return self._embed(list(texts)) if texts else []
+
+
 class NoOpEmbeddingBackend(EmbeddingBackend):
     """No-op embedding backend that disables embeddings.
 
@@ -138,14 +190,14 @@ class EmbeddingService:
         embedding = service.get_embedding("some text")
 
     Environment Variables:
-        EMBEDDING_BACKEND: Backend to use (openai|vllm|noop), default: openai
+        EMBEDDING_BACKEND: Backend to use (openai|vertex|vllm|noop), default: openai
     """
 
     def __init__(self, backend: str = None):
         """
         Args:
             backend: Override backend selection. If None, uses EMBEDDING_BACKEND env var.
-                    Options: 'openai', 'vllm', 'noop'
+                    Options: 'openai', 'vertex', 'vllm', 'noop'
         """
         if backend is None:
             backend = os.getenv("EMBEDDING_BACKEND", "openai").lower()
@@ -157,6 +209,8 @@ class EmbeddingService:
         """Create the appropriate backend instance."""
         if backend == "openai":
             return OpenAIEmbeddingBackend()
+        elif backend == "vertex":
+            return VertexEmbeddingBackend()
         elif backend == "vllm":
             return VLLMEmbeddingBackend()
         elif backend == "noop":
@@ -164,7 +218,7 @@ class EmbeddingService:
         else:
             raise ValueError(
                 f"Unknown embedding backend: {backend}. "
-                f"Options: 'openai', 'vllm', 'noop'"
+                f"Options: 'openai', 'vertex', 'vllm', 'noop'"
             )
 
     def get_embedding_dimension(self) -> int:
