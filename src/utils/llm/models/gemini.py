@@ -1,15 +1,11 @@
 
 import os
-from google.oauth2 import service_account
+
+from src.utils.llm.models.gcp import load_gcp_settings
 
 from src.utils.llm.models.data import ModelResponse
 
 
-# Required scopes for Vertex AI
-SCOPES = [
-    "https://www.googleapis.com/auth/cloud-platform",
-    "https://www.googleapis.com/auth/cloud-platform.read-only"
-]
 
 # List of supported Gemini models
 gemini_models = [
@@ -38,27 +34,12 @@ class GeminiVertexEngine:
         self.kwargs = kwargs
         self.GenerationConfig = GenerationConfig
         
-        # Get GCP configuration from environment variables
-        project_id = os.getenv("GCP_PROJECT")
-        region = os.getenv("GCP_REGION")
-        credentials_path = os.getenv("GCP_CREDENTIALS")
-        
-        if not project_id or not region:
-            raise ValueError(
-                "GCP_PROJECT and GCP_REGION must be provided in .env"
-            )
-        
-        if not credentials_path or not os.path.exists(credentials_path):
-            raise ValueError(
-                f"GCP_CREDENTIALS path not found: {credentials_path}"
-            )
-        
-        # Load credentials from the specified file with required scopes
-        credentials = service_account.Credentials.from_service_account_file(
-            credentials_path,
-            scopes=SCOPES
-        )
-                
+        # GCP project, region and credentials (service-account file or
+        # Application Default Credentials, e.g. on Cloud Run)
+        settings = load_gcp_settings()
+        project_id, region, credentials = \
+            settings.project, settings.region, settings.credentials
+
         # Initialize Vertex AI with the credentials
         try:
             init(
