@@ -18,6 +18,13 @@ from src.content.session_agenda.session_agenda import SessionAgenda
 from src.utils.data_process import save_feedback_to_csv
 from src.utils.logger.session_logger import SessionLogger, setup_logger
 from src.utils.logger.evaluation_logger import EvaluationLogger
+from src.utils.session_context import (
+    SessionContext,
+    bind_session_to_loop,
+    register_session_context,
+    unregister_session_context,
+    use_session_context,
+)
 from src.interview_session.user.user import User
 from src.interview_session.user.dummy_participant import UserDummyParticipant
 from src.content.memory_bank.memory_bank_vector_db import VectorMemoryBank
@@ -118,19 +125,36 @@ class InterviewSession:
             raise ValueError(
                 f"Unknown question bank type: {historical_question_bank_type}")
 
-        # Logger setup
-        setup_logger(self.user_id, self.session_id,
-                     console_output_files=["execution_log"])
-        EvaluationLogger.setup_logger(self.user_id, self.session_id)
+        # Logger setup. The loggers and the token tracker are attached to
+        # this session's context instead of process-wide globals, so that
+        # concurrent sessions never write into each other's folders.
+        session_logger = setup_logger(self.user_id, self.session_id,
+                                      console_output_files=["execution_log"])
+        evaluation_logger = EvaluationLogger.setup_logger(
+            self.user_id, self.session_id)
 
         # Token usage tracking setup
         self.token_tracker = TokenUsageTracker(
             session_id=str(self.session_id),
             user_id=self.user_id
         )
-        # Set the class variable so all agents can access it
-        BaseAgent.token_tracker = self.token_tracker
 
+        self.session_context = register_session_context(SessionContext(
+            user_id=self.user_id,
+            session_id=self.session_id,
+            logger=session_logger,
+            evaluation_logger=evaluation_logger,
+            token_tracker=self.token_tracker,
+        ))
+        # The rest of the setup (participants, agents) logs as this session.
+        with use_session_context(self.session_context):
+            self._init_participants(interaction_mode, user_config,
+                                    interview_config, max_turns)
+
+    def _init_participants(self, interaction_mode: str, user_config: UserConfig,
+                           interview_config: InterviewConfig,
+                           max_turns: Optional[int]):
+        """Create the participants and agents of the session."""
         # Chat history
         self.chat_history: list[Message] = []
 
@@ -279,7 +303,7 @@ class InterviewSession:
             self._user_message_count += 1
 
             # Update the turn counter for token tracking
-            BaseAgent.current_turn = self._user_message_count
+            self.session_context.current_turn = self._user_message_count
 
             # Save token usage snapshot every turn
             snapshot_path = self.token_tracker.save_snapshot()
@@ -378,6 +402,16 @@ class InterviewSession:
 
     async def run(self):
         """Run the interview session"""
+        # Every task and callback on this event loop now belongs to this
+        # session, including messages posted with call_soon_threadsafe.
+        bind_session_to_loop(self.session_context)
+        with use_session_context(self.session_context):
+            try:
+                await self._run()
+            finally:
+                unregister_session_context(self.session_context)
+
+    async def _run(self):
         # Augment session agenda with existing profile if applicable
         await self.agenda_manager.augment_session_agenda(additional_context_path=self._initial_additional_context_path)
 
@@ -449,6 +483,11 @@ class InterviewSession:
 
     def end_session(self):
         """End the session without triggering report update"""
+        # May be called from a web request thread: log as this session.
+        with use_session_context(self.session_context):
+            self._end_session()
+
+    def _end_session(self):
         self.session_in_progress = False
 
         # Save final token usage summary
