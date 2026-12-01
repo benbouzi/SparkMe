@@ -14,6 +14,7 @@ from pydantic import BaseModel
 from src.utils.llm.engines import get_engine, invoke_engine
 from src.utils.llm.xml_formatter import format_tool_as_xml_v2, parse_tool_calls
 from src.utils.logger.session_logger import SessionLogger
+from src.utils.llm.call_policy import call_with_retries, emit_metric, llm_executor
 from src.utils.session_context import (
     get_current_session_context,
     wrap_with_session_context,
@@ -63,47 +64,60 @@ class BaseAgent:
         pass
 
     def _call_engine(self, prompt: str):
-        '''Calls the LLM engine with the given prompt.'''
-        for attempt in range(3):
+        '''Calls the LLM engine with the given prompt, with retries.'''
+        model = getattr(self.engine, "model_name", None) or type(self.engine).__name__
+        ctx = get_current_session_context()
+        attempts = {"n": 0}
+
+        def _once():
+            attempts["n"] += 1
+            started = time.monotonic()
             try:
                 response = invoke_engine(self.engine, prompt)
-
-                # Track token usage if the session has a tracker
-                ctx = get_current_session_context()
-                if ctx is not None and ctx.token_tracker is not None:
-                    usage = response.get_token_usage()
-                    ctx.token_tracker.record_usage(
-                        agent_name=self.name,
-                        turn=ctx.current_turn,
-                        usage=usage
-                    )
-
-                    # Log token usage for visibility
-                    if usage['total_tokens'] > 0:
-                        SessionLogger.log_to_file(
-                            "execution_log",
-                            f"({self.name}) Token usage - "
-                            f"Input: {usage['prompt_tokens']}, "
-                            f"Output: {usage['completion_tokens']}, "
-                            f"Total: {usage['total_tokens']}",
-                            log_level="info"
-                        )
-
-                return response.content
             except Exception as e:
-                # Calculate exponential backoff sleep time (1s, 2s, 4s, 8s, etc.)
-                sleep_time = 2 ** attempt
+                emit_metric("llm_call", agent=self.name, model=model, ok=False,
+                            attempt=attempts["n"], latency_s=round(time.monotonic() - started, 3),
+                            error=type(e).__name__,
+                            session_id=getattr(ctx, "session_id", None))
+                raise
+            usage = response.get_token_usage()
+            emit_metric("llm_call", agent=self.name, model=model, ok=True,
+                        attempt=attempts["n"], latency_s=round(time.monotonic() - started, 3),
+                        prompt_tokens=usage.get("prompt_tokens", 0),
+                        completion_tokens=usage.get("completion_tokens", 0),
+                        session_id=getattr(ctx, "session_id", None))
+            return response, usage
+
+        def _on_failure(attempt, e, delay):
+            SessionLogger.log_to_file(
+                "execution_log",
+                f"({self.name}) Failed to invoke the chain "
+                f"{attempt + 1} times.\n{type(e)} <{e}>\n"
+                f"Sleeping for {delay:.1f} seconds before retrying...",
+                log_level="error"
+            )
+
+        response, usage = call_with_retries(_once, on_failure=_on_failure)
+
+        # Track token usage if the session has a tracker
+        if ctx is not None and ctx.token_tracker is not None:
+            ctx.token_tracker.record_usage(
+                agent_name=self.name,
+                turn=ctx.current_turn,
+                usage=usage
+            )
+            if usage['total_tokens'] > 0:
                 SessionLogger.log_to_file(
                     "execution_log",
-                    f"({self.name}) Failed to invoke the chain "
-                    f"{attempt + 1} times.\n{type(e)} <{e}>\n"
-                    f"Sleeping for {sleep_time} seconds before retrying...",
-                    log_level="error"
+                    f"({self.name}) Token usage - "
+                    f"Input: {usage['prompt_tokens']}, "
+                    f"Output: {usage['completion_tokens']}, "
+                    f"Total: {usage['total_tokens']}",
+                    log_level="info"
                 )
-                time.sleep(sleep_time)
 
-        raise e
-    
+        return response.content
+
     async def call_engine_async(self, prompt: str) -> str:
         '''Asynchronously call the LLM engine with the given prompt.'''
         # Run call_engine in a thread pool since it's a blocking operation.
@@ -111,7 +125,7 @@ class BaseAgent:
         # context into the thread explicitly.
         loop = asyncio.get_running_loop()
         return await loop.run_in_executor(
-            None,
+            llm_executor(),
             wrap_with_session_context(partial(self._call_engine, prompt))
         )
         

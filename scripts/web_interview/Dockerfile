@@ -34,12 +34,12 @@ ENV PORT=8080
 # Expose port (Cloud Run uses PORT env var)
 EXPOSE 8080
 
-# Use gunicorn optimized for I/O-bound workload
-# 2 workers × 4 threads = 8 concurrent requests per container
-# Cloud Run will auto-scale containers as needed
+# One worker only: interviews are kept in the memory of the process, and a
+# second worker would not see the sessions of the first. Threads serve the
+# concurrent requests; LLM calls run in their own pool (LLM_MAX_CONCURRENCY).
 CMD exec gunicorn --bind :$PORT \
     --workers 1 \
-    --threads 8 \
+    --threads ${GUNICORN_THREADS:-32} \
     --timeout 600 \
     --worker-class gthread \
     --access-logfile - \
