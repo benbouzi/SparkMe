@@ -15,8 +15,9 @@ import argparse
 import time
 import logging
 import secrets
-import hashlib
+import hmac
 import json
+from urllib.parse import urlparse
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from typing import Dict, Optional
@@ -27,6 +28,7 @@ from src.utils.speech.text_to_speech import TextToSpeechBase, create_tts_engine
 from src.utils.speech.audio_player import AudioPlayerBase, create_audio_player
 from src.utils.speech.speech_to_text import create_stt_engine
 from src.interview_session.interview_session import InterviewSession
+from src.web.user_store import LoginRateLimiter, UserStore, UsernameTakenError
 
 load_dotenv(override=True)
 
@@ -76,39 +78,42 @@ login_manager.init_app(app)
 login_manager.login_view = 'login'
 login_manager.login_message = 'Please log in to access the interview.'
 
-USERS_FILE = os.path.join(os.getenv('DATA_DIR', 'data'), 'users.json')
+# Former JSON user file, imported once into the database if present.
+LEGACY_USERS_FILE = os.path.join(os.getenv('DATA_DIR', 'data'), 'users.json')
+MIN_PASSWORD_LENGTH = int(os.getenv('MIN_PASSWORD_LENGTH', '8'))
+# When set, registration requires this invitation code.
+REGISTRATION_INVITE_CODE = os.getenv('REGISTRATION_INVITE_CODE', '')
+
+user_store = UserStore()
+_imported = user_store.import_legacy_json(LEGACY_USERS_FILE)
+if _imported:
+    print(f"[Auth] Imported {_imported} account(s) from {LEGACY_USERS_FILE}")
+login_rate_limiter = LoginRateLimiter(
+    max_failures=int(os.getenv('LOGIN_MAX_FAILURES', '5')),
+    window_seconds=float(os.getenv('LOGIN_LOCKOUT_SECONDS', '900')),
+)
 
 class User(UserMixin):
     def __init__(self, user_id, username):
         self.id = user_id
         self.username = username
 
-def load_users():
-    """Load users from JSON file"""
-    if os.path.exists(USERS_FILE):
-        try:
-            with open(USERS_FILE, 'r') as f:
-                return json.load(f)
-        except:
-            return {}
-    return {}
-
-def save_users(users):
-    """Save users to JSON file"""
-    os.makedirs(os.path.dirname(USERS_FILE), exist_ok=True)
-    with open(USERS_FILE, 'w') as f:
-        json.dump(users, f, indent=2)
-
-def hash_password(password):
-    """Hash password using SHA-256"""
-    return hashlib.sha256(password.encode()).hexdigest()
-
 @login_manager.user_loader
 def load_user(user_id):
-    users = load_users()
-    if user_id in users:
-        return User(user_id, users[user_id]['username'])
+    account = user_store.get(user_id)
+    if account:
+        return User(account.id, account.username)
     return None
+
+def _safe_next_url(target: Optional[str]) -> Optional[str]:
+    """Only follow redirects to paths on this site."""
+    if not target:
+        return None
+    parsed = urlparse(target)
+    if parsed.scheme or parsed.netloc or not target.startswith('/') or target.startswith('//'):
+        return None
+    return target
+
 
 # =============================================================================
 # LOGGING SETUP
@@ -228,23 +233,21 @@ def login():
         username = request.form.get('username', '').strip()
         password = request.form.get('password', '')
         
-        users = load_users()
-        
-        # Find user
-        user_id = None
-        for uid, user_data in users.items():
-            if user_data['username'] == username:
-                user_id = uid
-                break
-        
-        if user_id and users[user_id]['password'] == hash_password(password):
-            user = User(user_id, username)
-            login_user(user)
-            app.logger.info(f"User logged in: {username} ({user_id})")
-            
-            next_page = request.args.get('next')
-            return redirect(next_page if next_page else url_for('index'))  # Changed: go to index first
+        limiter_key = f"{request.remote_addr}|{username.lower()}"
+        if login_rate_limiter.is_blocked(limiter_key):
+            flash('Too many failed attempts. Please try again later.', 'error')
+            return render_template('login.html'), 429
+
+        account = user_store.authenticate(username, password)
+        if account:
+            login_rate_limiter.reset(limiter_key)
+            login_user(User(account.id, account.username))
+            app.logger.info(f"User logged in: {account.id}")
+
+            next_page = _safe_next_url(request.args.get('next'))
+            return redirect(next_page or url_for('index'))
         else:
+            login_rate_limiter.record_failure(limiter_key)
             flash('Invalid username or password', 'error')
     
     return render_template('login.html')
@@ -259,40 +262,44 @@ def register():
         username = request.form.get('username', '').strip()
         password = request.form.get('password', '')
         
+        form = dict(invite_required=bool(REGISTRATION_INVITE_CODE),
+                    min_password_length=MIN_PASSWORD_LENGTH)
+
+        if REGISTRATION_INVITE_CODE and not hmac.compare_digest(
+                request.form.get('invite_code', '').strip().encode(),
+                REGISTRATION_INVITE_CODE.encode()):
+            flash('Invalid invitation code', 'error')
+            return render_template('register.html', **form)
+
         if not username or not password:
             flash('Username and password are required', 'error')
-            return render_template('register.html')
-        
-        if len(password) < 6:
-            flash('Password must be at least 6 characters', 'error')
-            return render_template('register.html')
-        
-        users = load_users()
-        
-        # Check if username exists
-        for user_data in users.values():
-            if user_data['username'] == username:
-                flash('Username already exists', 'error')
-                return render_template('register.html')
-        
-        # Create new user
-        user_id = secrets.token_urlsafe(16)
-        users[user_id] = {
-            'username': username,
-            'password': hash_password(password),
-            'created_at': time.time()
-        }
-        save_users(users)
-        
+            return render_template('register.html', **form)
+
+        if len(username) > 150:
+            flash('Username is too long', 'error')
+            return render_template('register.html', **form)
+
+        if len(password) < MIN_PASSWORD_LENGTH:
+            flash(f'Password must be at least {MIN_PASSWORD_LENGTH} characters', 'error')
+            return render_template('register.html', **form)
+
+        try:
+            account = user_store.create(username, password)
+        except UsernameTakenError:
+            flash('Username already exists', 'error')
+            return render_template('register.html', **form)
+
         # Create user directories
-        os.makedirs(os.path.join(os.getenv('LOGS_DIR', 'logs'), user_id), exist_ok=True)
-        os.makedirs(os.path.join(os.getenv('DATA_DIR', 'data'), user_id), exist_ok=True)
-        
-        app.logger.info(f"New user registered: {username} ({user_id})")
+        os.makedirs(os.path.join(os.getenv('LOGS_DIR', 'logs'), account.id), exist_ok=True)
+        os.makedirs(os.path.join(os.getenv('DATA_DIR', 'data'), account.id), exist_ok=True)
+
+        app.logger.info(f"New user registered: {account.id}")
         flash('Registration successful! Please login.', 'success')
         return redirect(url_for('login'))
-    
-    return render_template('register.html')
+
+    return render_template('register.html',
+                           invite_required=bool(REGISTRATION_INVITE_CODE),
+                           min_password_length=MIN_PASSWORD_LENGTH)
 
 @app.route('/logout')
 @login_required

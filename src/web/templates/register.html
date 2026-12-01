@@ -147,9 +147,16 @@
             
             <div class="form-group">
                 <label for="password">Password</label>
-                <input type="password" id="password" name="password" required minlength="6">
-                <div class="help-text">Minimum 6 characters</div>
+                <input type="password" id="password" name="password" required minlength="{{ min_password_length or 8 }}">
+                <div class="help-text">Minimum {{ min_password_length or 8 }} characters</div>
             </div>
+            {% if invite_required %}
+            <div class="form-group">
+                <label for="invite_code">Invitation code</label>
+                <input type="text" id="invite_code" name="invite_code" required autocomplete="off">
+                <div class="help-text">Provided by the study team</div>
+            </div>
+            {% endif %}
             
             <button type="submit">Create Account</button>
         </form>
