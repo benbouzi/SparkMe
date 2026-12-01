@@ -6,11 +6,13 @@ from typing import Dict, Any, List, Optional
 
 from tiktoken import get_encoding
 
+from src.utils.session_context import get_current_session_context
+
 
 class EvaluationLogger:
     """Logger for evaluation results."""
     
-    _current_logger = None
+    _current_logger = None  # kept for backward compatibility, no longer read
     
     def __init__(self, user_id: Optional[str] = None, session_id: Optional[int] = None):
         """Initialize evaluation logger.
@@ -34,8 +36,11 @@ class EvaluationLogger:
     
     @classmethod
     def get_current_logger(cls) -> Optional['EvaluationLogger']:
-        """Get the current logger instance."""
-        return cls._current_logger
+        """Get the evaluation logger of the current session, if any."""
+        ctx = get_current_session_context()
+        if ctx is not None:
+            return ctx.evaluation_logger
+        return None
     
     @classmethod
     def setup_logger(
@@ -49,9 +54,8 @@ class EvaluationLogger:
             user_id: User identifier
             session_id: Optional session identifier
         """
-        logger = cls(user_id=user_id, session_id=session_id)
-        cls._current_logger = logger
-        return logger
+        # Not stored globally: the caller attaches it to the session context.
+        return cls(user_id=user_id, session_id=session_id)
 
     def log_prompt_response(
         self,

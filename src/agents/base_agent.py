@@ -14,6 +14,10 @@ from pydantic import BaseModel
 from src.utils.llm.engines import get_engine, invoke_engine
 from src.utils.llm.xml_formatter import format_tool_as_xml_v2, parse_tool_calls
 from src.utils.logger.session_logger import SessionLogger
+from src.utils.session_context import (
+    get_current_session_context,
+    wrap_with_session_context,
+)
 
 # Load environment variables
 
@@ -23,10 +27,9 @@ class BaseAgent:
 
     # Class variable shared by all instances
     use_baseline: bool = False
-    # Shared token tracker across all agents (set by InterviewSession)
-    token_tracker = None
-    # Shared turn counter (set by InterviewSession)
-    current_turn = 0
+    # The token tracker and the turn counter belong to the session, not to
+    # the class: they are read from the current SessionContext so that
+    # concurrent sessions keep separate counts.
 
     class Event(BaseModel):
         """Event class for all events. All events inherits from this class."""
@@ -65,12 +68,13 @@ class BaseAgent:
             try:
                 response = invoke_engine(self.engine, prompt)
 
-                # Track token usage if tracker is available
-                if BaseAgent.token_tracker is not None:
+                # Track token usage if the session has a tracker
+                ctx = get_current_session_context()
+                if ctx is not None and ctx.token_tracker is not None:
                     usage = response.get_token_usage()
-                    BaseAgent.token_tracker.record_usage(
+                    ctx.token_tracker.record_usage(
                         agent_name=self.name,
-                        turn=BaseAgent.current_turn,
+                        turn=ctx.current_turn,
                         usage=usage
                     )
 
@@ -102,11 +106,13 @@ class BaseAgent:
     
     async def call_engine_async(self, prompt: str) -> str:
         '''Asynchronously call the LLM engine with the given prompt.'''
-        # Run call_engine in a thread pool since it's a blocking operation
+        # Run call_engine in a thread pool since it's a blocking operation.
+        # Pool threads are shared by all sessions, so carry this session's
+        # context into the thread explicitly.
         loop = asyncio.get_running_loop()
         return await loop.run_in_executor(
             None,
-            partial(self._call_engine, prompt)
+            wrap_with_session_context(partial(self._call_engine, prompt))
         )
         
     def add_event(self, sender: str, tag: str, content: str):

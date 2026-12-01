@@ -5,6 +5,8 @@ from typing import List, Optional
 
 import threading
 
+from src.utils.session_context import get_current_session_context
+
 LOGS_DIR = os.getenv("LOGS_DIR")
 
 LOG_LEVELS = {
@@ -25,7 +27,12 @@ LOG_LEVELS = {
 class SessionLogger:
     _file_locks = {}
     _locks_lock = threading.Lock()
-    _current_logger = None
+    # Logger used outside any interview session (setup_default_logger).
+    # Session loggers are never stored here: they live in the session
+    # context, so that concurrent sessions cannot overwrite each other.
+    _default_logger = None
+    # Process-level logger for messages that belong to no known session.
+    _unbound_logger = logging.getLogger("sparkme.unbound_session")
     
     @classmethod
     def log_to_file(cls, file_name: str, message: str, log_level: str = "info") -> None:
@@ -39,7 +46,13 @@ class SessionLogger:
         # Get the current instance's logger
         current_logger = cls.get_current_logger()
         if not current_logger:
-            raise RuntimeError("No logger has been initialized. Call setup_logger or setup_default_logger first.")
+            # Never guess a participant folder: keep the message out of
+            # every user's logs instead.
+            cls._unbound_logger.log(
+                LOG_LEVELS[log_level]["log_level"],
+                "[%s] (no active session) %s", file_name, message
+            )
+            return
             
         # Create logger for this specific file
         logger_id = f"{current_logger.user_id}_{current_logger.session_id or current_logger.log_type}_{file_name}"
@@ -92,7 +105,10 @@ class SessionLogger:
 
     @classmethod
     def get_current_logger(cls):
-        return cls._current_logger
+        ctx = get_current_session_context()
+        if ctx is not None and ctx.logger is not None:
+            return ctx.logger
+        return cls._default_logger
 
     def __init__(self, user_id: str, session_id: Optional[int] = None, log_type: str = None, 
                  log_level=logging.INFO, console_output_files: List[str] = None):
@@ -101,11 +117,8 @@ class SessionLogger:
         self.log_type = log_type
         self.log_level = log_level
         self.log_dir = pathlib.Path(LOGS_DIR) / user_id
-        self.console_output_files = console_output_files        
-        
-        # Store this instance as the current logger
-        SessionLogger._current_logger = self
-        
+        self.console_output_files = console_output_files
+
         # Setup base logger
         logger_id = f"{'session' if session_id else log_type}_{user_id}_{session_id or ''}"
         self.logger = logging.getLogger(logger_id)
@@ -133,13 +146,15 @@ def setup_default_logger(
         log_level: Logging level (default: logging.INFO)
         console_output_files: List of file names to output to console
     """
-    return SessionLogger(
+    logger = SessionLogger(
         user_id=user_id,
         session_id=None,
         log_type=log_type,
         log_level=log_level,
         console_output_files=console_output_files
     )
+    SessionLogger._default_logger = logger
+    return logger
 
 def setup_logger(
     user_id: str, 
@@ -147,7 +162,10 @@ def setup_logger(
     log_level: int = logging.INFO,
     console_output_files: Optional[List[str]] = None
 ) -> SessionLogger:
-    """Setup a new session logger.
+    """Create a new session logger.
+
+    The logger is not made global: attach it to the session's
+    ``SessionContext`` so that only that session writes with it.
     
     Args:
         user_id: User identifier
