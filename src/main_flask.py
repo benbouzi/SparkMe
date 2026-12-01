@@ -30,6 +30,8 @@ from src.utils.speech.audio_player import AudioPlayerBase, create_audio_player
 from src.utils.speech.speech_to_text import create_stt_engine
 from src.interview_session.interview_session import InterviewSession
 from src.web.user_store import LoginRateLimiter, UserStore, UsernameTakenError
+from src.web import gdpr
+from markupsafe import Markup
 
 load_dotenv(override=True)
 
@@ -383,14 +385,146 @@ def logout():
 # PAGE ROUTES - PROTECTED (REQUIRE LOGIN)
 # =============================================================================
 
+# =============================================================================
+# GDPR: CONSENT, ACCESS, ERASURE, RETENTION
+# =============================================================================
+
+CONSENT_VERSION = os.getenv('CONSENT_VERSION', gdpr.CONSENT_VERSION_DEFAULT)
+CONSENT_TEXT_PATH = os.getenv('CONSENT_TEXT_PATH', 'data/configs/consent_notice.html')
+CONSENT_LANG = os.getenv('CONSENT_LANG', 'en')
+STUDY_CONTACT = os.getenv('STUDY_CONTACT', '')
+DATA_RETENTION_DAYS = float(os.getenv('DATA_RETENTION_DAYS', '0') or 0)
+if IS_PRODUCTION and not DATA_RETENTION_DAYS:
+    print("[GDPR] Warning: DATA_RETENTION_DAYS is not set, data is kept indefinitely")
+
+def _consent_notice_html() -> Markup:
+    # Written by the study team (trusted operator content), not by participants.
+    try:
+        with open(CONSENT_TEXT_PATH, 'r', encoding='utf-8') as f:
+            return Markup(f.read())
+    except OSError:
+        return Markup('<p>The information notice is missing: set CONSENT_TEXT_PATH.</p>')
+
+def has_consented(user_id: str) -> bool:
+    return user_store.consent_accepted_at(user_id, CONSENT_VERSION) is not None
+
+def consent_required(view):
+    """Interview pages and APIs are only reachable after consent."""
+    from functools import wraps
+
+    @wraps(view)
+    def wrapper(*args, **kwargs):
+        if not has_consented(current_user.id):
+            if request.path.startswith('/api/'):
+                return jsonify({'success': False, 'error': 'Consent required',
+                                'consent_url': url_for('consent')}), 403
+            return redirect(url_for('consent'))
+        return view(*args, **kwargs)
+    return wrapper
+
+@app.route('/consent', methods=['GET', 'POST'])
+@login_required
+def consent():
+    if request.method == 'POST':
+        if request.form.get('accept') != 'yes':
+            flash('Please tick the box to agree, or log out.', 'error')
+        else:
+            user_store.record_consent(current_user.id, CONSENT_VERSION)
+            app.logger.info(f"Consent {CONSENT_VERSION} recorded for {current_user.id}")
+            return redirect(url_for('index'))
+    return render_template('consent.html', notice_html=_consent_notice_html(),
+                           consent_version=CONSENT_VERSION, lang=CONSENT_LANG)
+
+@app.route('/my-data')
+@login_required
+def my_data():
+    accepted = user_store.consent_accepted_at(current_user.id, CONSENT_VERSION)
+    return render_template(
+        'my_data.html', username=current_user.username,
+        consent_date=time.strftime('%Y-%m-%d', time.localtime(accepted)) if accepted else None,
+        retention_days=int(DATA_RETENTION_DAYS) if DATA_RETENTION_DAYS else None,
+        contact=STUDY_CONTACT)
+
+@app.route('/api/my-data/export')
+@login_required
+def export_my_data():
+    user_id = current_user.id
+    account = {
+        'user_id': user_id,
+        'username': current_user.username,
+        'created_at': user_store.created_at(user_id),
+        'consent_version': CONSENT_VERSION,
+        'consent_accepted_at': user_store.consent_accepted_at(user_id, CONSENT_VERSION),
+    }
+    archive = gdpr.export_user_data(user_id, account)
+    app.logger.info(f"Data export for {user_id}")
+    return Response(archive, mimetype='application/zip', headers={
+        'Content-Disposition': 'attachment; filename="my-interview-data.zip"'})
+
+def _end_and_discard_sessions(user_id: str) -> list:
+    """Stop the user's interviews and make sure they write nothing more."""
+    stopped = []
+    for token, wrapper in list(active_sessions.items()):
+        if wrapper.user_id != user_id:
+            continue
+        session = wrapper.interview_session
+        session.discard_data = True
+        try:
+            session.end_session()
+        except Exception as e:  # never block an erasure request
+            app.logger.warning(f"Could not end session during erasure: {e}")
+        active_sessions.pop(token, None)
+        last_messages_by_session.pop(token, None)
+        session_audio_cache.pop(token, None)
+        stopped.append(session)
+    return stopped
+
+def _erase_after_sessions_stop(user_id: str, sessions: list, timeout: float = 120.0):
+    """Background tasks of a stopping interview may still flush files:
+    erase again once they are done."""
+    def _wait_and_erase():
+        deadline = time.time() + timeout
+        while time.time() < deadline and not all(
+                getattr(s, 'session_completed', True) for s in sessions):
+            time.sleep(1)
+        gdpr.delete_user_files(user_id)
+    threading.Thread(target=_wait_and_erase, daemon=True, name="GdprErase").start()
+
+@app.route('/api/my-data/delete', methods=['POST'])
+@login_required
+def delete_my_data():
+    if request.form.get('confirm') != 'yes' and not (request.is_json and request.json.get('confirm') == 'yes'):
+        return jsonify({'success': False, 'error': 'Confirmation required'}), 400
+    user_id = current_user.id
+    sessions = _end_and_discard_sessions(user_id)
+    gdpr.delete_user_files(user_id)
+    user_store.delete(user_id)
+    if sessions:
+        _erase_after_sessions_stop(user_id, sessions)
+    logout_user()
+    app.logger.info(f"Account and data erased for {user_id}")
+    flash('Your account and your data have been erased.', 'success')
+    return redirect(url_for('login'))
+
+def purge_expired_data():
+    if not DATA_RETENTION_DAYS:
+        return []
+    active = {w.user_id for w in active_sessions.values()}
+    purged = gdpr.purge_expired(user_store, DATA_RETENTION_DAYS, active_user_ids=active)
+    if purged:
+        app.logger.info(f"[GDPR] Retention: erased {len(purged)} inactive account(s)")
+    return purged
+
 @app.route('/')
 @login_required  # MUST BE LOGGED IN TO SEE INSTRUCTIONS
+@consent_required
 def index():
     """Landing page with instructions - shown after login"""
     return render_template('index.html', username=current_user.username)
 
 @app.route('/chat')
 @login_required  # MUST BE LOGGED IN
+@consent_required
 def unified_chat():
     """Unified chat interface"""
     return render_template('chat.html', username=current_user.username)
@@ -402,6 +536,7 @@ def unified_chat():
 
 @app.route('/api/start-session', methods=['POST'])
 @login_required  # PROTECTED
+@consent_required
 def start_session():
     """Initialize a new interview session using authenticated user's ID"""
     user_id = current_user.id
@@ -445,6 +580,7 @@ def start_session():
 
 @app.route('/api/send-message', methods=['POST'])
 @login_required  # PROTECTED
+@consent_required
 def send_message():
     """Send a text message to the interview session"""
     data = request.json
@@ -480,6 +616,7 @@ def send_message():
 
 @app.route('/api/send-voice', methods=['POST'])
 @login_required  # PROTECTED
+@consent_required
 def send_voice():
     """Send a voice message to the interview session"""
     session_token = request.form.get('session_token')
@@ -844,6 +981,7 @@ def debug_session():
 
 @app.route('/process_audio', methods=['POST'])
 @login_required  # PROTECTED
+@consent_required
 def process_audio():
     """Compatibility route for older speech_chat.html template"""
     session_token = request.form.get('session_token')
@@ -1047,8 +1185,17 @@ def cleanup_old_sessions():
     if audio_cleaned > 0:
         print(f"[Cleanup] Removed {audio_cleaned} stale audio cache entries")
 
+_cleanup_started = False
+_cleanup_lock = threading.Lock()
+
 def start_cleanup_thread():
-    """Start background thread for session cleanup"""
+    """Start background thread for session cleanup (once per process)"""
+    global _cleanup_started
+    with _cleanup_lock:
+        if _cleanup_started:
+            return
+        _cleanup_started = True
+
     def cleanup_loop():
         while True:
             time.sleep(300)  # Every 5 minutes
@@ -1056,10 +1203,20 @@ def start_cleanup_thread():
                 cleanup_old_sessions()
             except Exception as e:
                 print(f"[Cleanup] Error: {e}")
+            try:
+                purge_expired_data()
+            except Exception as e:
+                print(f"[GDPR] Retention purge error: {e}")
     
     t = threading.Thread(target=cleanup_loop, daemon=True, name="SessionCleanup")
     t.start()
     print("[Cleanup] Started session cleanup thread")
+
+# Under gunicorn the __main__ block below never runs: start the cleanup
+# (session timeouts and GDPR retention purge) when the module is imported.
+if __name__ != '__main__' and not os.getenv('PYTEST_CURRENT_TEST') and \
+        os.getenv('SPARKME_DISABLE_BACKGROUND', '').lower() not in ('1', 'true'):
+    start_cleanup_thread()
 
 # =============================================================================
 # MAIN

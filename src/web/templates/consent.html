@@ -1,0 +1,47 @@
+<!DOCTYPE html>
+<html lang="{{ lang }}">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Consent - Interview App</title>
+    <style>
+        * { margin: 0; padding: 0; box-sizing: border-box; }
+        body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+               background: linear-gradient(135deg, #667eea 0%, #764ba2 100%); min-height: 100vh;
+               display: flex; align-items: center; justify-content: center; padding: 24px 16px; }
+        .container { background: white; padding: 32px; border-radius: 12px;
+                     box-shadow: 0 20px 60px rgba(0,0,0,.3); width: 100%; max-width: 720px; }
+        h1 { color: #333; margin-bottom: 20px; font-size: 26px; }
+        h2 { color: #333; margin: 20px 0 8px; font-size: 18px; }
+        p, li { color: #444; line-height: 1.6; margin-bottom: 10px; }
+        ul { margin-left: 20px; }
+        .notice { max-height: 50vh; overflow-y: auto; border: 1px solid #ddd; border-radius: 8px;
+                  padding: 16px; margin-bottom: 20px; background: #fafafa; }
+        label { display: flex; gap: 10px; align-items: flex-start; color: #333; margin-bottom: 16px; }
+        button, .button { display: inline-block; padding: 12px 20px; border: 0; border-radius: 8px;
+                  background: linear-gradient(135deg, #667eea 0%, #764ba2 100%); color: white;
+                  font-size: 15px; cursor: pointer; text-decoration: none; margin: 4px 8px 4px 0; }
+        .secondary { background: #eee; color: #333; }
+        .danger { background: #c62828; }
+        .flash { padding: 10px 14px; border-radius: 8px; margin-bottom: 16px; background: #fdecea; color: #8a1c1c; }
+        .flash.success, .flash.info { background: #e8f5e9; color: #1b5e20; }
+        .muted { color: #777; font-size: 14px; }
+    </style>
+</head>
+<body>
+    <div class="container">
+        <h1>Information and consent</h1>
+        {% with messages = get_flashed_messages(with_categories=true) %}
+          {% for category, message in messages %}<div class="flash {{ category }}">{{ message }}</div>{% endfor %}
+        {% endwith %}
+        <div class="notice">{{ notice_html }}</div>
+        <form method="POST" action="/consent">
+            <label><input type="checkbox" name="accept" value="yes" required>
+                <span>I have read this information and I agree to take part in the interview and to the processing of my answers as described above.</span></label>
+            <button type="submit">I agree, continue</button>
+            <a class="button secondary" href="/logout">I do not agree</a>
+        </form>
+        <p class="muted">Version {{ consent_version }}. You can withdraw at any time and erase your data from the "My data" page.</p>
+    </div>
+</body>
+</html>
