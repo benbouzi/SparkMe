@@ -308,6 +308,10 @@ class InterviewSession:
             # Update the turn counter for token tracking
             self.session_context.current_turn = self._user_message_count
 
+            # Checkpoint the notes so that a crash or a restart of the
+            # server does not lose the whole interview.
+            self._checkpoint_banks()
+
             # Save token usage snapshot every turn
             snapshot_path = self.token_tracker.save_snapshot()
             SessionLogger.log_to_file(
@@ -402,6 +406,17 @@ class InterviewSession:
                 f"to chat history."
             )
         )
+
+    def _checkpoint_banks(self):
+        every = int(os.getenv("CHECKPOINT_EVERY_TURNS", "1"))
+        if self.discard_data or every <= 0 or self._user_message_count % every:
+            return
+        try:
+            self.memory_bank.save_to_file(self.user_id)
+            self.historical_question_bank.save_to_file(self.user_id)
+        except Exception as e:  # a failed checkpoint must not stop the interview
+            SessionLogger.log_to_file(
+                "execution_log", f"[CHECKPOINT] Failed: {e}", log_level="error")
 
     async def run(self):
         """Run the interview session"""

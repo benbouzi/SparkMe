@@ -41,6 +41,11 @@ NON_SENSITIVE_VARS+="ENABLE_DEBUG_ROUTES=false,"
 # Only needed if the pages are served from another domain than the API:
 # NON_SENSITIVE_VARS+="ALLOWED_ORIGINS=https://your-domain.example,"
 
+# LLM calls: concurrency cap, retries, JSON metrics in Cloud Logging
+NON_SENSITIVE_VARS+="LLM_MAX_CONCURRENCY=32,"
+NON_SENSITIVE_VARS+="LLM_MAX_RETRIES=4,"
+NON_SENSITIVE_VARS+="CHECKPOINT_EVERY_TURNS=1,"
+
 # Session Defaults
 NON_SENSITIVE_VARS+="SESSION_TIMEOUT_MINUTES=30,"
 NON_SENSITIVE_VARS+="MEMORY_THRESHOLD_FOR_UPDATE=15"
@@ -74,6 +79,15 @@ echo "📂 Syncing local config files to Bucket..."
 gcloud storage cp -r ./data/configs gs://$BUCKET_NAME/
 
 # Deploy to Cloud Run with mounted storage (Gen2)
+# Why these flags:
+#  --min-instances 1 / --max-instances 1: interviews live in the memory of one
+#    process. A second instance would not know them, and scaling to zero
+#    would end every interview in progress. One 2-vCPU instance handles a
+#    few dozen simultaneous interviews (LLM calls are I/O bound).
+#  --no-cpu-throttling: the note-taker and the planner keep working between
+#    HTTP requests; with the default throttling they stall.
+#  --session-affinity: keeps a participant on the same instance during
+#    redeployments.
 echo "Deploying to Cloud Run..."
 gcloud run deploy $SERVICE_NAME \
   --source . \
@@ -83,11 +97,28 @@ gcloud run deploy $SERVICE_NAME \
   --memory 2Gi \
   --cpu 2 \
   --timeout 300 \
+  --min-instances 1 \
+  --max-instances 1 \
+  --no-cpu-throttling \
+  --session-affinity \
+  --concurrency 80 \
   --set-env-vars "$NON_SENSITIVE_VARS" \
   --set-secrets "OPENAI_API_KEY=openai-api-key:latest" \
   --set-secrets "FLASK_SECRET_KEY=flask-secret-key:latest" \
   --add-volume name=data,type=cloud-storage,bucket=$BUCKET_NAME \
   --add-volume-mount volume=data,mount-path=/app/data
+
+# Monitoring (run once, adapt the values):
+# 1. Log-based metric on the JSON line written for each LLM call:
+#   gcloud logging metrics create sparkme_llm_errors \
+#     --description="Failed LLM calls" \
+#     --log-filter='resource.type="cloud_run_revision" AND jsonPayload.event="llm_call" AND jsonPayload.ok=false'
+# 2. Uptime check on $SERVICE_URL/health and an alert policy on the metric
+#    above, from Cloud Monitoring > Alerting.
+# 3. A billing budget with e-mail alerts:
+#   gcloud billing budgets create --billing-account=<ACCOUNT_ID> \
+#     --display-name="SparkMe" --budget-amount=500EUR \
+#     --threshold-rule=percent=0.5 --threshold-rule=percent=0.9
 
 # Get the URL
 echo ""
